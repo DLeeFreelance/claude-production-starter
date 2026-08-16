@@ -14,6 +14,20 @@ const SYSTEM = [
   "summary is one short sentence.",
 ].join("\n");
 
+/**
+ * Honesty guard, not a gate: the per-request cap is enforced pre-flight on a
+ * token estimate, so the actual settled cost can exceed it. By then the money is
+ * spent; log the overshoot instead of hiding it (see README, Known limitations).
+ */
+function warnIfOverCap(actualRequestUsd: number): void {
+  if (actualRequestUsd > config.maxCostPerRequestUsd) {
+    console.warn(
+      `per-request cost overshoot: actual $${actualRequestUsd.toFixed(6)} exceeded ` +
+        `MAX_COST_PER_REQUEST_USD=${config.maxCostPerRequestUsd} after settlement`,
+    );
+  }
+}
+
 export type PipelineOutcome =
   | { status: 200; data: Ticket; costUsd: number; provider: string }
   | { status: 400; error: string; risk: string; reasons: string[] }
@@ -55,36 +69,67 @@ export async function runPipeline(
   }
   const userContent = wrapUserContent(message);
 
-  // 3. Cost control: refuse before spending. Two gates: a per-request ceiling and the daily budget.
+  // 3. Cost control: refuse before spending. Two gates: a per-request ceiling and the
+  //    daily budget. The estimate is *reserved* (check-and-record in one step) so a
+  //    concurrent request cannot pass the affordability check on the same funds while
+  //    this one is mid-flight; the reservation is settled to actual usage afterwards.
   const estInputTokens = estimateTokens(SYSTEM + userContent);
   const estCost = costUsd(config.model, estInputTokens, config.maxOutputTokens);
   if (estCost > config.maxCostPerRequestUsd) {
     return { status: 402, error: "request exceeds per-request cost cap", remainingUsd: deps.budget.remaining() };
   }
-  if (!deps.budget.canAfford(estCost)) {
+  if (!deps.budget.tryReserve(estCost)) {
     return { status: 402, error: "daily budget exhausted", remainingUsd: deps.budget.remaining() };
   }
 
-  // 4. Model call, output capped.
-  const first = await deps.provider.complete({
-    system: SYSTEM,
-    user: userContent,
-    model: config.model,
-    maxOutputTokens: config.maxOutputTokens,
-  });
-  const spent = costUsd(config.model, first.usage.inputTokens, first.usage.outputTokens);
-  deps.budget.record(spent);
-
-  // 5. Structured-output validation, with a single bounded repair attempt.
-  let validated = validateTicket(first.text);
-  if (!validated.ok) {
-    const repair = await deps.provider.complete({
+  // 4. Model call, output capped. Release the reservation if the call fails.
+  let first;
+  try {
+    first = await deps.provider.complete({
       system: SYSTEM,
-      user: `${userContent}\n\nYour previous answer was invalid: ${validated.error}.\nReturn ONLY corrected JSON.`,
+      user: userContent,
       model: config.model,
       maxOutputTokens: config.maxOutputTokens,
     });
-    deps.budget.record(costUsd(config.model, repair.usage.inputTokens, repair.usage.outputTokens));
+  } catch (err) {
+    deps.budget.settle(estCost, 0);
+    throw err;
+  }
+  const spent = costUsd(config.model, first.usage.inputTokens, first.usage.outputTokens);
+  deps.budget.settle(estCost, spent);
+  let totalSpent = spent;
+  warnIfOverCap(totalSpent);
+
+  // 5. Structured-output validation, with a single bounded repair attempt. The repair
+  //    is a second spend, so it must re-pass both cost gates before it happens: the
+  //    per-request cap on the request's cumulative cost, and a fresh reservation
+  //    against whatever budget is left after the first call settled.
+  let validated = validateTicket(first.text);
+  if (!validated.ok) {
+    const repairUser = `${userContent}\n\nYour previous answer was invalid: ${validated.error}.\nReturn ONLY corrected JSON.`;
+    const estRepair = costUsd(config.model, estimateTokens(SYSTEM + repairUser), config.maxOutputTokens);
+    if (totalSpent + estRepair > config.maxCostPerRequestUsd) {
+      return { status: 402, error: "request exceeds per-request cost cap", remainingUsd: deps.budget.remaining() };
+    }
+    if (!deps.budget.tryReserve(estRepair)) {
+      return { status: 402, error: "daily budget exhausted", remainingUsd: deps.budget.remaining() };
+    }
+    let repair;
+    try {
+      repair = await deps.provider.complete({
+        system: SYSTEM,
+        user: repairUser,
+        model: config.model,
+        maxOutputTokens: config.maxOutputTokens,
+      });
+    } catch (err) {
+      deps.budget.settle(estRepair, 0);
+      throw err;
+    }
+    const repairSpent = costUsd(config.model, repair.usage.inputTokens, repair.usage.outputTokens);
+    deps.budget.settle(estRepair, repairSpent);
+    totalSpent += repairSpent;
+    warnIfOverCap(totalSpent);
     validated = validateTicket(repair.text);
   }
   if (!validated.ok) {
@@ -94,7 +139,8 @@ export async function runPipeline(
   return {
     status: 200,
     data: validated.data,
-    costUsd: Number(spent.toFixed(6)),
+    // Total across first call + repair: the same number the budget recorded.
+    costUsd: Number(totalSpent.toFixed(6)),
     provider: deps.provider.name,
   };
 }

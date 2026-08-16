@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { estimateTokens, costUsd, BudgetTracker } from "../src/guards/cost";
 
 describe("token and cost math", () => {
@@ -31,5 +31,61 @@ describe("BudgetTracker", () => {
     const budget = new BudgetTracker(0);
     expect(budget.canAfford(0.0001)).toBe(false);
     expect(budget.canAfford(0)).toBe(true);
+  });
+
+  it("tryReserve records the estimate in the same step it checks it", () => {
+    const budget = new BudgetTracker(1.0);
+    expect(budget.tryReserve(0.6)).toBe(true);
+    // The reservation is visible immediately: a second reserve sees the funds gone.
+    expect(budget.tryReserve(0.6)).toBe(false);
+    expect(budget.spent).toBeCloseTo(0.6, 9);
+  });
+
+  it("a failed tryReserve reserves nothing", () => {
+    const budget = new BudgetTracker(0.5);
+    expect(budget.tryReserve(0.6)).toBe(false);
+    expect(budget.spent).toBe(0);
+  });
+
+  it("settle reconciles a reservation down to actual usage", () => {
+    const budget = new BudgetTracker(1.0);
+    budget.tryReserve(0.6);
+    budget.settle(0.6, 0.1);
+    expect(budget.spent).toBeCloseTo(0.1, 9);
+    expect(budget.remaining()).toBeCloseTo(0.9, 9);
+  });
+
+  it("settle with zero actual releases the reservation entirely", () => {
+    const budget = new BudgetTracker(1.0);
+    budget.tryReserve(0.6);
+    budget.settle(0.6, 0);
+    expect(budget.spent).toBe(0);
+  });
+
+  it("warns when settling an actual above the estimate pushes the day over budget", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const budget = new BudgetTracker(1.0);
+      budget.tryReserve(0.5);
+      // The provider reported usage far above the estimate; the gate already passed.
+      budget.settle(0.5, 1.5);
+      expect(budget.spent).toBeCloseTo(1.5, 9);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]![0])).toMatch(/daily budget/);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("does not warn when settlement stays within the budget", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const budget = new BudgetTracker(1.0);
+      budget.tryReserve(0.6);
+      budget.settle(0.6, 0.1);
+      expect(warn).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

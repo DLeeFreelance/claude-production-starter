@@ -34,7 +34,12 @@ export async function createServer(overrides: Partial<Deps> = {}) {
       res.status(400).json({ error: "message is required" });
       return;
     }
-    const clientKey = (req.header("x-api-key") ?? req.ip ?? "anon").toString();
+    // Rate-limit on the transport identity (req.ip), which the caller cannot freely
+    // forge. Never key the limiter on a client-supplied header like `x-api-key`:
+    // anyone could rotate the value and mint a fresh bucket per request. `x-api-key`
+    // may still be logged as an identity label, but real per-key limiting requires
+    // upstream authentication that verifies the key before trusting it.
+    const clientKey = (req.ip ?? "anon").toString();
 
     try {
       const outcome = await runPipeline(clientKey, message, { provider, limiter, budget });
@@ -42,7 +47,10 @@ export async function createServer(overrides: Partial<Deps> = {}) {
       const { status, ...body } = outcome;
       res.status(status).json(body);
     } catch (err) {
-      res.status(502).json({ error: "upstream model error", detail: (err as Error).message });
+      // Log the real failure server-side; never echo upstream/internal error text
+      // to the client (it can carry hostnames, key fragments, or provider details).
+      console.error("upstream model error:", err);
+      res.status(502).json({ error: "upstream model error" });
     }
   });
 

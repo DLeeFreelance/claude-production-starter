@@ -73,16 +73,18 @@ into). Swap in OpenAI or a local model by writing one class against `LLMProvider
 | GET    | `/health` | liveness + which provider is active      |
 | POST   | `/chat`   | run the guarded classification pipeline  |
 
-`POST /chat` body: `{ "message": string }`. Send `x-api-key` to key the rate limiter per
-client (falls back to IP).
+`POST /chat` body: `{ "message": string }`. The rate limiter is keyed on the caller's
+IP address. An `x-api-key` header is accepted as an identity label for logging, never
+as a limiter key, because the client controls it (see Known limitations).
 
 Status codes map to the guard that stopped the request: `429` rate limit, `400` injection,
 `402` budget, `422` unparseable output, `200` success.
 
 ## The four guards, and why they matter
 
-- **Rate limiting** (`src/guards/rateLimit.ts`) - token bucket per client key. Without it,
-  one loop or one bad actor exhausts your model quota and your budget in minutes.
+- **Rate limiting** (`src/guards/rateLimit.ts`) - token bucket per client IP. Without it,
+  one loop or one bad actor exhausts your model quota and your budget in minutes. Idle
+  buckets that have refilled are evicted, so cycling keys cannot grow memory without bound.
 - **Prompt-injection guards** (`src/guards/promptInjection.ts`) - heuristics catch the
   common attacks, and the structural defense wraps every user message as untrusted data so
   it is never read as instructions. Honest scope: heuristics are defense-in-depth, not a
@@ -109,16 +111,57 @@ npm run typecheck
 
 Coverage spans each guard in isolation plus the full pipeline (200 / 400 / 402 / 429 paths).
 
-## What is intentionally simple
+## Known limitations & threat model
 
-Kept obvious so the engineering is easy to read. For a real deployment:
+These are deliberate scope cuts. Each one is documented instead of half-built, so you
+know exactly where the edges are before you rely on this in production.
 
-- Rate limiter and budget tracker are **in-memory / single-instance**. Back them with Redis
-  or a shared store to enforce limits across multiple instances.
-- Token estimation is a **~4 chars/token heuristic** for pre-flight budgeting; actual usage
-  comes back from the API and is what gets recorded.
-- The pricing table is **configuration**. Update it when prices change.
-- Add auth, request logging, and tracing at the edge for production.
+- **Single instance only.** The rate limiter and the budget tracker are in-memory. Run
+  two server processes and you get two independent limits and two independent budgets.
+  The distributed shape is documented, not built: back the buckets with Redis
+  (INCR + EXPIRE per client key) and the budget with a shared counter, keeping the same
+  interfaces.
+- **Injection heuristics have known false negatives.** The regex set catches the common
+  attack shapes and misses paraphrases of them (for example "forget the above" or
+  "developer message:"). It is defense in depth, useful for logging and cheap early
+  rejection, and it is not a guarantee. The real defense is structural: user text is
+  wrapped in `<user_data>` tags, presented as data to classify, and never concatenated
+  into the instructions.
+- **`x-api-key` is a label, not an identity.** The limiter keys on `req.ip` because the
+  caller cannot freely forge the transport identity, while any caller can rotate a header
+  value and mint fresh buckets. Before an API key can drive per-key policy it must be
+  verified by upstream authentication, which this scaffold does not include. Related:
+  behind a reverse proxy, `req.ip` is the proxy unless you configure Express
+  `trust proxy` correctly.
+- **The daily budget resets at the UTC day boundary**, not the operator's local
+  midnight. A team at UTC-8 sees the reset at 4pm local time. Fine for a scaffold; a
+  real deployment should pin the reset to an explicit timezone or a rolling window.
+  A related edge: a request that reserves budget before the reset and settles after
+  it is charged to the day it settles in (the roll discards the old day's
+  reservation along with the rest of that day's spend), so a call spanning midnight
+  mis-charges by at most its own cost, once, at the boundary.
+- **Token estimation is a ~4 chars/token heuristic**, used only for the pre-flight gate.
+  The budget reserves the estimate (priced at the full output-token ceiling, so it
+  usually overshoots), then settles to the actual usage the API reports. What is
+  recorded is always the real number, and the pre-flight guess can be wrong in both
+  directions on unusual input.
+- **Cost caps are enforced pre-flight, on that estimate.** Both `MAX_COST_PER_REQUEST_USD`
+  and `DAILY_BUDGET_USD` gate before the call, using the estimate above; the actual
+  usage the provider reports is reconciled afterwards, when the money is already
+  spent. So a single request's real cost can land above the per-request cap, and the
+  daily total can overshoot the budget by at most one in-flight request's
+  actual-minus-estimate. This is inherent to pre-flight budgeting: you cannot know
+  the true cost before making the call. Output cost is bounded by `MAX_OUTPUT_TOKENS`
+  on every call; an unbounded input-side overrun would require the provider to report
+  far more input tokens than were sent, which is outside this trust model. When a
+  settlement lands over either cap, the overshoot is logged via `console.warn`, so
+  overspend is observable rather than silent. The real fix is documented, not built:
+  a provider that supports pre-commit or streaming cost checks, or a hard
+  server-side clamp on input size before the call.
+- **The pricing table is configuration.** Update it when prices change. An unknown model
+  name currently falls back to the mock (zero) price, which under-records spend; pin
+  your model names.
+- **No auth, request logging, or tracing.** Add them at the edge for production.
 
 ## License
 
